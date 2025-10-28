@@ -7,6 +7,8 @@ const { sendOrderConfirmationEmail, sendStatusUpdateEmail, sendReturnApprovalEma
 
 const ALLOWED_STATUSES = ['pending', 'paid', 'shipped', 'delivered', 'returned', 'cancelled'];
 
+// ========== POST ROUTES (must come before GET /:id) ==========
+
 // Create order
 router.post('/', authOptional, async (req, res) => {
   try {
@@ -111,6 +113,65 @@ router.post('/', authOptional, async (req, res) => {
   }
 });
 
+// Send custom email
+router.post('/send-mail', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const { to, subject, html } = req.body || {};
+
+    if (!to || !subject || !html) {
+      return res.status(400).json({ ok: false, message: 'Missing required fields: to, subject, html' });
+    }
+
+    const result = await sendCustomEmail(to, subject, html);
+
+    if (result.ok) {
+      return res.json({ ok: true, message: 'Email sent', messageId: result.messageId });
+    } else {
+      return res.status(500).json({ ok: false, message: result.error });
+    }
+  } catch (e) {
+    console.error('Send mail error:', e);
+    return res.status(500).json({ ok: false, message: 'Failed to send email' });
+  }
+});
+
+// Request return (by body)
+router.post('/request-return', requireAuth, async (req, res) => {
+  try {
+    const { orderId, reason, upiId, photoUrl } = req.body || {};
+    if (!orderId) return res.status(400).json({ ok: false, message: 'Missing orderId' });
+    if (!reason || !reason.trim()) return res.status(400).json({ ok: false, message: 'Return reason is required' });
+
+    const order = await Order.findById(orderId);
+    if (!order) return res.status(404).json({ ok: false, message: 'Order not found' });
+
+    if (String(order.userId) !== String(req.user._id)) return res.status(403).json({ ok: false, message: 'Forbidden' });
+
+    const deliveredAt = order.deliveredAt || (order.status === 'delivered' ? order.updatedAt : null);
+    if (!deliveredAt || order.status !== 'delivered') {
+      return res.status(400).json({ ok: false, message: 'Return can only be requested for delivered orders' });
+    }
+    const ms7d = 7 * 24 * 60 * 60 * 1000;
+    if (Date.now() - new Date(deliveredAt).getTime() > ms7d) {
+      return res.status(400).json({ ok: false, message: 'Return period expired.' });
+    }
+
+    order.returnReason = reason.trim();
+    order.refundUpiId = typeof upiId === 'string' ? upiId.trim() : '';
+    order.returnPhoto = typeof photoUrl === 'string' ? photoUrl.trim() : '';
+    order.returnRequestedAt = new Date();
+    order.returnStatus = 'Pending';
+    await order.save();
+
+    return res.json({ ok: true, data: order, message: 'Return request submitted' });
+  } catch (e) {
+    console.error('Request return (body) error:', e);
+    return res.status(500).json({ ok: false, message: 'Failed to submit return request' });
+  }
+});
+
+// ========== GET ROUTES WITH SPECIFIC PATHS (must come before GET /:id) ==========
+
 // List orders for current user (mine=1) or admin all
 router.get('/', authOptional, async (req, res) => {
   try {
@@ -132,7 +193,7 @@ router.get('/', authOptional, async (req, res) => {
   }
 });
 
-// Alias: GET /api/orders/mine
+// Get user's orders
 router.get('/mine', requireAuth, async (req, res) => {
   try {
     const docs = await Order.find({ userId: req.user._id }).sort({ createdAt: -1 }).lean();
@@ -142,6 +203,35 @@ router.get('/mine', requireAuth, async (req, res) => {
     return res.status(500).json({ ok: false, message: 'Server error' });
   }
 });
+
+// Admin: list return requests
+router.get('/returns', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const docs = await Order.find({ returnStatus: { $in: ['Pending', 'Approved', 'Rejected'] } })
+      .populate('userId')
+      .sort({ createdAt: -1 })
+      .lean();
+    return res.json({ ok: true, data: docs });
+  } catch (e) {
+    console.error('List returns error:', e);
+    return res.status(500).json({ ok: false, message: 'Server error' });
+  }
+});
+
+// User: list my return requests
+router.get('/mine-returns', requireAuth, async (req, res) => {
+  try {
+    const docs = await Order.find({ userId: req.user._id, returnStatus: { $in: ['Pending', 'Approved', 'Rejected'] } })
+      .sort({ createdAt: -1 })
+      .lean();
+    return res.json({ ok: true, data: docs });
+  } catch (e) {
+    console.error('List my returns error:', e);
+    return res.status(500).json({ ok: false, message: 'Server error' });
+  }
+});
+
+// ========== GET/PUT/POST ROUTES WITH /:id (can come before generic GET /:id) ==========
 
 // Get one order (owner or admin)
 router.get('/:id', authOptional, async (req, res) => {
@@ -256,7 +346,7 @@ router.post('/:id/email', requireAuth, async (req, res) => {
   }
 });
 
-// Request return
+// Request return (by URL)
 router.post('/:id/request-return', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
@@ -354,90 +444,6 @@ router.put('/:id/admin-update', requireAuth, requireAdmin, async (req, res) => {
   } catch (e) {
     console.error('Admin update order error:', e);
     return res.status(500).json({ ok: false, message: 'Failed to update order' });
-  }
-});
-
-// Send custom email
-router.post('/send-mail', requireAuth, requireAdmin, async (req, res) => {
-  try {
-    const { to, subject, html } = req.body || {};
-
-    if (!to || !subject || !html) {
-      return res.status(400).json({ ok: false, message: 'Missing required fields: to, subject, html' });
-    }
-
-    const result = await sendCustomEmail(to, subject, html);
-
-    if (result.ok) {
-      return res.json({ ok: true, message: 'Email sent', messageId: result.messageId });
-    } else {
-      return res.status(500).json({ ok: false, message: result.error });
-    }
-  } catch (e) {
-    console.error('Send mail error:', e);
-    return res.status(500).json({ ok: false, message: 'Failed to send email' });
-  }
-});
-
-// Alternate: request return by body (matches spec)
-router.post('/request-return', requireAuth, async (req, res) => {
-  try {
-    const { orderId, reason, upiId, photoUrl } = req.body || {};
-    if (!orderId) return res.status(400).json({ ok: false, message: 'Missing orderId' });
-    if (!reason || !reason.trim()) return res.status(400).json({ ok: false, message: 'Return reason is required' });
-
-    const order = await Order.findById(orderId);
-    if (!order) return res.status(404).json({ ok: false, message: 'Order not found' });
-
-    if (String(order.userId) !== String(req.user._id)) return res.status(403).json({ ok: false, message: 'Forbidden' });
-
-    const deliveredAt = order.deliveredAt || (order.status === 'delivered' ? order.updatedAt : null);
-    if (!deliveredAt || order.status !== 'delivered') {
-      return res.status(400).json({ ok: false, message: 'Return can only be requested for delivered orders' });
-    }
-    const ms7d = 7 * 24 * 60 * 60 * 1000;
-    if (Date.now() - new Date(deliveredAt).getTime() > ms7d) {
-      return res.status(400).json({ ok: false, message: 'Return period expired.' });
-    }
-
-    order.returnReason = reason.trim();
-    order.refundUpiId = typeof upiId === 'string' ? upiId.trim() : '';
-    order.returnPhoto = typeof photoUrl === 'string' ? photoUrl.trim() : '';
-    order.returnRequestedAt = new Date();
-    order.returnStatus = 'Pending';
-    await order.save();
-
-    return res.json({ ok: true, data: order, message: 'Return request submitted' });
-  } catch (e) {
-    console.error('Request return (body) error:', e);
-    return res.status(500).json({ ok: false, message: 'Failed to submit return request' });
-  }
-});
-
-// Admin: list return requests
-router.get('/returns', requireAuth, requireAdmin, async (req, res) => {
-  try {
-    const docs = await Order.find({ returnStatus: { $in: ['Pending', 'Approved', 'Rejected'] } })
-      .populate('userId')
-      .sort({ createdAt: -1 })
-      .lean();
-    return res.json({ ok: true, data: docs });
-  } catch (e) {
-    console.error('List returns error:', e);
-    return res.status(500).json({ ok: false, message: 'Server error' });
-  }
-});
-
-// User: list my return requests
-router.get('/mine-returns', requireAuth, async (req, res) => {
-  try {
-    const docs = await Order.find({ userId: req.user._id, returnStatus: { $in: ['Pending', 'Approved', 'Rejected'] } })
-      .sort({ createdAt: -1 })
-      .lean();
-    return res.json({ ok: true, data: docs });
-  } catch (e) {
-    console.error('List my returns error:', e);
-    return res.status(500).json({ ok: false, message: 'Server error' });
   }
 });
 
